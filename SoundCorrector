@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# SoundCorrector - tries to fix sound on Linux laptops.
+# Fixes are stored per brand in the brands/ folder.
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/lib/common.sh"
+. "$SCRIPT_DIR/lib/diagnostics.sh"
+
+ORIG_ARGS=("$@")
+CMD=""
+BRAND_OVERRIDE=""
+QUIRK_OVERRIDE=""
+CARD=0
+
+usage() {
+  cat <<'EOF'
+Usage: sudo ./SoundCorrector <command> [options]
+
+Commands:
+  diagnose     Show brand, sound card, codec, driver, firmware and current output.
+  fix          Apply the fix for the detected brand (attempt 1) and adjust sound now.
+  next         Apply the next attempt for the brand when the last one gave no sound.
+  revert       Undo everything the program wrote to /etc/modprobe.d.
+  test         Play a test sound on the sound card.
+  list         List the available brands and fix folders.
+  gui          Open the graphical interface (needs python3-gi and GTK 3).
+  install-boot Install the one-time boot options screen service.
+  boot-reboot  Reboot now and show the temporary boot options screen once.
+  help         Show this help.
+
+Options:
+  --simulate, -n   Show what would be done, without changing the system.
+  --brand NAME     Force the brand: positivo, samsung, lenovo, hp, dell, acer, asus or generic.
+  --quirk VALUE    Use a specific value (e.g. 0x40 on Positivo, or a kernel model name).
+  --card N         ALSA card number (default: 0).
+
+Per-brand folders: brands/<brand>/ (read each README.md).
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --simulate|-n) SIMULATE=1 ;;
+    --brand)      shift; BRAND_OVERRIDE="${1:-}" ;;
+    --quirk)      shift; QUIRK_OVERRIDE="${1:-}" ;;
+    --card)       shift; CARD="${1:-0}" ;;
+    -h|--help|help) CMD="help" ;;
+    diagnose|diag|fix|next|revert|test|list|gui|install-boot|boot-reboot|reboot) CMD="$1" ;;
+    *) error "Unknown option: $1"; usage; exit 1 ;;
+  esac
+  shift
+done
+
+BRAND_ORDER="positivo samsung lenovo hp asus acer dell generic"
+
+list_brands() {
+  local detected; detected="$(detect_brand)"
+  title "Brands with a fix folder (brands/)"
+  local brand folder
+  for brand in $BRAND_ORDER; do
+    folder="$SCRIPT_DIR/brands/$brand/fix.sh"
+    [ -f "$folder" ] || continue
+    (
+      BRAND_NAME=""; BRAND_SUMMARY=""; BRAND_CODECS=""
+      # shellcheck disable=SC1090
+      . "$folder" 2>/dev/null
+      local mark=""
+      [ "$brand" = "$detected" ] && mark="   <== detected on this laptop"
+      printf "  %-10s %s%s\n" "$brand" "${BRAND_NAME:-$brand}" "$mark"
+      printf "             %s\n" "${BRAND_SUMMARY:-}"
+      printf "             Codecs: %s\n" "${BRAND_CODECS:-}"
+    )
+  done
+  echo
+  info "Your laptop: $(read_dmi sys_vendor) $(read_dmi product_name) (board $(read_dmi board_name))."
+  info "To apply: sudo ./SoundCorrector fix"
+}
+
+apply_fix() {
+  local action="$1"
+  local brand="${BRAND_OVERRIDE:-$(detect_brand)}"
+  brand="$(printf '%s' "$brand" | tr '[:upper:]' '[:lower:]')"
+  if [ ! -f "$SCRIPT_DIR/brands/$brand/fix.sh" ]; then
+    error "There is no folder for brand '$brand'. Try: ./SoundCorrector list"
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "$SCRIPT_DIR/brands/$brand/fix.sh"
+  brand_build_candidates
+
+  local total="${#CANDIDATES[@]}"
+  if [ "$total" -eq 0 ]; then
+    error "No fix option available for $BRAND_NAME."
+    exit 1
+  fi
+
+  local state_file="$STATE_DIR/state" saved_brand="" saved_idx=""
+  if [ -f "$state_file" ]; then
+    saved_brand="$(cut -d: -f1 "$state_file" 2>/dev/null)"
+    saved_idx="$(cut -d: -f2 "$state_file" 2>/dev/null)"
+  fi
+
+  local idx=0 line=""
+  if [ -n "$QUIRK_OVERRIDE" ]; then
+    line="$(brand_quirk_line "$QUIRK_OVERRIDE")"
+    idx=0
+    total=1
+    info "Value chosen by you: $QUIRK_OVERRIDE"
+  else
+    if [ "$action" = "next" ]; then
+      if [ "$saved_brand" = "$brand" ] && [ -n "$saved_idx" ] && [ "$saved_idx" -ge 0 ] 2>/dev/null; then
+        idx=$((saved_idx + 1))
+        if [ "$idx" -ge "$total" ]; then
+          warn "All $total attempts for $BRAND_NAME were already used. Going back to the first."
+          idx=0
+        fi
+      else
+        warn "No previous attempt found for '$brand'. Starting with the first."
+        idx=0
+      fi
+    else
+      idx=0
+    fi
+    line="${CANDIDATES[$idx]}"
+  fi
+
+  title "Sound fix: $BRAND_NAME"
+  info "Attempt $((idx + 1)) of $total"
+  [ -n "${BRAND_NOTE:-}" ] && warn "$BRAND_NOTE"
+
+  info "Writing the driver option: $line"
+  write_modprobe "$line"
+  save_state "${brand}:${idx}"
+
+  update_initramfs
+
+  title "Adjusting sound now (no reboot needed)"
+  brand_fix_now "$CARD"
+
+  title "Next steps"
+  if [ "$SIMULATE" = "1" ]; then
+    info "Simulate mode: nothing was changed on the system."
+    info "To apply for real: sudo ./SoundCorrector $action"
+  else
+    info "1. Reboot the computer: sudo reboot"
+    info "2. After boot, test: ./SoundCorrector test"
+    info "3. If there is still no sound: sudo ./SoundCorrector next  (tries the next option)"
+    info "4. To undo everything: sudo ./SoundCorrector revert"
+  fi
+}
+
+case "$CMD" in
+  help)
+    usage ;;
+  diagnose|diag)
+    diagnose ;;
+  list)
+    list_brands ;;
+  test)
+    test_sound "$CARD" ;;
+  install-boot)
+    if [ "$SIMULATE" != "1" ] && ! is_root; then
+      ensure_root "${ORIG_ARGS[@]}"
+    fi
+    install_boot_unit ;;
+  boot-reboot|reboot)
+    if [ "$SIMULATE" != "1" ] && ! is_root; then
+      ensure_root "${ORIG_ARGS[@]}"
+    fi
+    arm_boot_and_reboot ;;
+  gui)
+    if ! command -v python3 >/dev/null 2>&1; then
+      error "python3 is not installed. Install python3 and python3-gi to use the interface."
+      exit 1
+    fi
+    exec python3 "$SCRIPT_DIR/SoundCorrector-gui" ;;
+  revert)
+    if [ "$SIMULATE" != "1" ] && ! is_root; then
+      ensure_root "${ORIG_ARGS[@]}"
+    fi
+    revert_all ;;
+  fix|next)
+    if [ "$SIMULATE" != "1" ] && ! is_root; then
+      ensure_root "${ORIG_ARGS[@]}"
+    fi
+    apply_fix "$CMD" ;;
+  *)
+    usage
+    exit 1 ;;
+esac

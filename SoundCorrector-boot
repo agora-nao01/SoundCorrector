@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""SoundCorrector temporary boot options screen.
+
+Runs on the text console at boot, but only when the one-time flag
+/var/lib/soundcorrector/boot-menu-once exists. The flag is removed at
+start, so the screen never appears on normal boots.
+
+The screen lets you adjust the speaker mixer, test a sound, pick a
+driver option (quirk), apply the next attempt, and reboot to load it.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+try:
+    import curses
+except ImportError:  # pragma: no cover
+    curses = None
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(APP_DIR, "SoundCorrector")
+FLAG = "/var/lib/soundcorrector/boot-menu-once"
+WAV = "/usr/share/sounds/alsa/Front_Center.wav"
+CARD = "0"
+COUNTDOWN_SECONDS = 20
+IDLE_SECONDS = 180
+VOLUME_STEPS = [60, 80, 100]
+
+MIXER_ON = [
+    ["cset", "name=Speaker Switch", "on"],
+    ["cset", "name=Headphone Switch", "off"],
+    ["cset", "name=HPVol SPKVol Switch", "3"],
+    ["cset", "name=DAC Ramp Rate", "8"],
+    ["cset", "name=DAC Playback Volume", "100%"],
+    ["cset", "name=SPKL Playback Volume", "100%"],
+    ["cset", "name=SPKR Playback Volume", "100%"],
+    ["cset", "name=HPL Playback Volume", "100%"],
+    ["cset", "name=HPR Playback Volume", "100%"],
+]
+
+
+def run(argv, timeout=180):
+    try:
+        res = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout,
+        )
+        return res.returncode, res.stdout.strip()
+    except FileNotFoundError:
+        return 127, "Command not found: %s" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "Timeout: %s" % " ".join(argv)
+    except Exception as exc:  # keep the boot screen alive
+        return 1, "Error: %s" % exc
+
+
+def read_file(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return default
+
+
+def detect_brand():
+    code, out = run([
+        "bash", "-c", 'cd "$1" && . lib/common.sh && detect_brand', "_", APP_DIR,
+    ], timeout=10)
+    if code == 0 and out:
+        return out.splitlines()[-1].strip()
+    return "generic"
+
+
+def laptop_name():
+    vendor = read_file("/sys/class/dmi/id/sys_vendor", "?")
+    product = read_file("/sys/class/dmi/id/product_name", "?")
+    return ("%s %s" % (vendor, product)).strip()
+
+
+def card_line():
+    cards = read_file("/proc/asound/cards")
+    for line in cards.splitlines():
+        if line.strip() and not line.strip().startswith("---"):
+            return " ".join(line.split())
+    return "No sound card found"
+
+
+def current_option():
+    text = read_file("/etc/modprobe.d/soundcorrector.conf")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    return " ".join(lines) if lines else "No driver option written yet"
+
+
+def loaded_quirk():
+    raw = read_file("/sys/module/snd_soc_sof_es8336/parameters/quirk", "")
+    try:
+        return hex(int(raw))
+    except ValueError:
+        return "driver not loaded"
+
+
+def describe_quirk(value):
+    if not value.lower().startswith("0x"):
+        return value
+    try:
+        n = int(value, 16)
+    except ValueError:
+        return value
+    parts = ["SSP%d" % (n & 0xF)]
+    parts.append("speaker on GPIO1" if n & 0x10 else "speaker on GPIO0")
+    if n & 0x20:
+        parts.append("DMIC")
+    if n & 0x40:
+        parts.append("jack inverted")
+    if n & 0x80:
+        parts.append("headphone GPIO")
+    if n & 0x100:
+        parts.append("headset mic1")
+    return ", ".join(parts)
+
+
+def option_value(option_line):
+    for key in ("quirk", "model", "dsp_driver"):
+        match = re.search(r"%s=(\S+)" % key, option_line)
+        if match:
+            return match.group(1)
+    return option_line
+
+
+def get_candidates(brand):
+    cmd = (
+        'cd "$1" && . lib/common.sh && brand="$2" && . "brands/$brand/fix.sh" '
+        '&& brand_build_candidates && printf "%s\\n" "${CANDIDATES[@]}"'
+    )
+    code, out = run(["bash", "-c", cmd, "_", APP_DIR, brand], timeout=15)
+    if code == 0:
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if lines:
+            return lines
+    return ["options snd_soc_sof_es8336 quirk=0x40"]
+
+
+def amixer(args, quiet=True):
+    argv = ["amixer", "-q", "-c", CARD] + args if quiet else ["amixer", "-c", CARD] + args
+    return run(argv, timeout=10)
+
+
+def amixer_read(control):
+    code, out = run(["amixer", "-c", CARD, "sget", control], timeout=10)
+    return out if code == 0 else ""
+
+
+def speaker_on():
+    text = amixer_read("Speaker")
+    return "[on]" in text.lower()
+
+
+def current_volume():
+    text = amixer_read("SPKL")
+    match = re.search(r"\[(\d+)%\]", text)
+    if match:
+        return int(match.group(1))
+    return 100
+
+
+def mixer_adjust():
+    for args in MIXER_ON:
+        amixer(args)
+
+
+def toggle_speaker():
+    target = "off" if speaker_on() else "on"
+    amixer(["cset", "name=Speaker Switch", target])
+    amixer(["sset", "Speaker", target])
+    return target
+
+
+def cycle_volume():
+    now = current_volume()
+    higher = [v for v in VOLUME_STEPS if v > now]
+    level = higher[0] if higher else VOLUME_STEPS[0]
+    for ctrl in ("DAC Playback Volume", "SPKL Playback Volume", "SPKR Playback Volume",
+                 "HPL Playback Volume", "HPR Playback Volume"):
+        amixer(["cset", "name=%s" % ctrl, "%d%%" % level])
+    return level
+
+
+def play_test():
+    mixer_adjust()
+    if shutil.which("aplay") and os.path.isfile(WAV):
+        code, out = run(["aplay", "-q", "-D", "plughw:%s" % CARD, WAV], timeout=20)
+        return code, out or "Test sound finished."
+    if shutil.which("speaker-test"):
+        code, out = run(
+            ["speaker-test", "-t", "wav", "-c", "2", "-l", "1", "-D", "plughw:%s" % CARD],
+            timeout=20,
+        )
+        return code, out or "Test tone finished."
+    return 127, "aplay is not installed (install alsa-utils)."
+
+
+def apply_quirk(value):
+    return run([SCRIPT, "fix", "--quirk", value], timeout=300)
+
+
+def apply_next():
+    return run([SCRIPT, "next"], timeout=300)
+
+
+def clear_flag():
+    try:
+        os.remove(FLAG)
+    except OSError:
+        pass
+
+
+class BootMenu:
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.brand = detect_brand()
+        self.candidates = get_candidates(self.brand)
+        self.log = []
+        self.mode = "menu"
+        self.selected = 0
+        self.confirm_reboot = False
+        self.last_key = time.time()
+        self.colors = False
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.stdscr.keypad(True)
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            curses.init_pair(4, curses.COLOR_RED, -1)
+            self.colors = True
+
+    # ---------- drawing ----------
+
+    def attr(self, pair, extra=0):
+        if self.colors:
+            return curses.color_pair(pair) | extra
+        return extra
+
+    def add(self, y, x, text, attr=0):
+        height, width = self.stdscr.getmaxyx()
+        if y < 0 or y >= height or x < 0 or x >= width:
+            return
+        try:
+            self.stdscr.addnstr(y, x, text, max(0, width - x - 1), attr)
+        except curses.error:
+            pass
+
+    def fill(self, y, text, attr=0):
+        _, width = self.stdscr.getmaxyx()
+        self.add(y, 0, text[:max(0, width - 1)].ljust(width - 1), attr)
+
+    def log_lines(self):
+        lines = []
+        for entry in self.log[-10:]:
+            for raw in str(entry).splitlines():
+                raw = raw.strip()
+                if raw:
+                    lines.append(raw)
+        return lines
+
+    def draw(self):
+        height, width = self.stdscr.getmaxyx()
+        self.stdscr.erase()
+        title = "SoundCorrector - temporary boot options"
+        self.fill(0, title.center(width - 1), self.attr(1, curses.A_BOLD))
+        self.fill(1, "=" * (width - 1), self.attr(1))
+
+        y = 2
+        self.add(y, 2, "Laptop : %s" % laptop_name()); y += 1
+        self.add(y, 2, "Brand  : %s      Card: %s" % (self.brand, card_line())); y += 1
+        option = current_option()
+        self.add(y, 2, "Option : %s" % option); y += 1
+        self.add(y, 2, "Option : %s" % describe_quirk(option_value(option))); y += 1
+        self.add(y, 2, "Loaded : %s      Speaker: %s      Volume: %d%%" % (
+            loaded_quirk(), "on" if speaker_on() else "off", current_volume())); y += 1
+        self.fill(y, "-" * (width - 1), self.attr(1)); y += 1
+
+        if self.mode == "quirk":
+            y = self.draw_quirk_list(y, width)
+        else:
+            y = self.draw_main_menu(y, width)
+        self.fill(y, "-" * (width - 1), self.attr(1)); y += 1
+
+        footer_y = height - 1
+        available = max(0, footer_y - y)
+        lines = self.log_lines()
+        shown = lines[-available:] if available else []
+        for line in shown:
+            self.add(y, 2, line, self.attr(3)); y += 1
+
+        if self.confirm_reboot:
+            self.fill(footer_y, "Reboot now to load the driver option? [y/N]", self.attr(3, curses.A_BOLD))
+        elif self.mode == "quirk":
+            self.fill(footer_y, "Up/Down or number = select, Enter = apply, B = back", self.attr(1))
+        else:
+            idle = int(time.time() - self.last_key)
+            left = max(0, IDLE_SECONDS - idle)
+            self.fill(footer_y, "Press a key. Auto continue in %d s." % left, self.attr(1))
+        self.stdscr.noutrefresh()
+        curses.doupdate()
+
+    def draw_main_menu(self, y, width):
+        items = [
+            ("T", "Test sound now (adjusts the mixer first)"),
+            ("S", "Toggle speaker on/off"),
+            ("V", "Cycle volume (DAC/SPKL/SPKR: 60, 80, 100%)"),
+            ("Q", "Choose a quirk value ..."),
+            ("N", "Apply next attempt (writes config and initramfs)"),
+            ("R", "Reboot now (load the chosen option)"),
+            ("C", "Continue boot"),
+        ]
+        for key, text in items:
+            self.add(y, 2, "[%s] %s" % (key, text), self.attr(2 if key in "CR" else 0)); y += 1
+        return y
+
+    def draw_quirk_list(self, y, width):
+        self.add(y, 2, "Choose a quirk for %s" % self.brand, self.attr(1, curses.A_BOLD)); y += 1
+        height, _ = self.stdscr.getmaxyx()
+        max_rows = max(1, height - y - 6)
+        start = 0
+        if self.selected >= max_rows:
+            start = self.selected - max_rows + 1
+        for idx in range(start, min(len(self.candidates), start + max_rows)):
+            line = self.candidates[idx]
+            value = option_value(line)
+            marker = ">" if idx == self.selected else " "
+            text = "%s %d. %-6s %s" % (marker, idx + 1, value, describe_quirk(value))
+            attr = curses.A_REVERSE if idx == self.selected else 0
+            self.add(y, 2, text, attr); y += 1
+        return y
+
+    # ---------- actions ----------
+
+    def add_log(self, text):
+        self.log.append(str(text))
+        if len(self.log) > 40:
+            self.log = self.log[-40:]
+
+    def message_working(self, text):
+        height, width = self.stdscr.getmaxyx()
+        self.fill(max(0, height - 1), text[:width - 1], self.attr(3, curses.A_BOLD))
+        self.stdscr.refresh()
+
+    def do_test_sound(self):
+        self.message_working("Playing test sound ...")
+        code, out = play_test()
+        self.add_log("Test sound: " + ("played without error." if code == 0 else "failed."))
+        if code != 0 and out:
+            self.add_log(out)
+
+    def do_toggle_speaker(self):
+        state = toggle_speaker()
+        self.add_log("Speaker switch: %s" % state)
+
+    def do_cycle_volume(self):
+        level = cycle_volume()
+        self.add_log("Speaker volume: %d%%" % level)
+
+    def do_apply_quirk(self, index):
+        line = self.candidates[index]
+        value = option_value(line)
+        self.message_working("Writing %s ... please wait." % value)
+        code, out = apply_quirk(value)
+        if code == 0:
+            self.add_log("Saved: %s (%s)" % (line, describe_quirk(value)))
+            self.add_log("Reboot with R to load the new option. Then test the sound.")
+        else:
+            self.add_log("Could not save the option (exit %d)." % code)
+            if out:
+                self.add_log(out.splitlines()[-1])
+
+    def do_apply_next(self):
+        self.message_working("Applying the next attempt ... please wait.")
+        code, out = apply_next()
+        option = current_option()
+        if code == 0:
+            self.add_log("Next attempt: %s" % option)
+            self.add_log("Reboot with R to load it. Then test the sound.")
+        else:
+            self.add_log("Could not apply the next attempt (exit %d)." % code)
+            if out:
+                self.add_log(out.splitlines()[-1])
+
+    # ---------- input ----------
+
+    def handle_key(self, key):
+        self.last_key = time.time()
+        if self.confirm_reboot:
+            self.confirm_reboot = False
+            if key in (ord("y"), ord("Y")):
+                return "reboot"
+            return None
+        if self.mode == "quirk":
+            if key in (curses.KEY_UP, ord("k")):
+                self.selected = max(0, self.selected - 1)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                self.selected = min(len(self.candidates) - 1, self.selected + 1)
+            elif key in (curses.KEY_ENTER, 10, 13):
+                self.mode = "menu"
+                self.do_apply_quirk(self.selected)
+            elif ord("1") <= key <= ord("9"):
+                idx = key - ord("1")
+                if idx < len(self.candidates):
+                    self.selected = idx
+            elif key in (ord("b"), ord("B"), 27):
+                self.mode = "menu"
+            return None
+        ch = chr(key).lower() if 0 <= key < 256 else ""
+        if ch == "t":
+            self.do_test_sound()
+        elif ch == "s":
+            self.do_toggle_speaker()
+        elif ch == "v":
+            self.do_cycle_volume()
+        elif ch == "q":
+            self.mode = "quirk"
+        elif ch == "n":
+            self.do_apply_next()
+        elif ch == "r":
+            self.confirm_reboot = True
+        elif ch in ("c", "\n", "\r"):
+            return "continue"
+        return None
+
+    def run(self):
+        self.stdscr.timeout(150)
+        action = None
+        while action is None:
+            self.draw()
+            key = self.stdscr.getch()
+            if key != -1:
+                action = self.handle_key(key)
+            elif time.time() - self.last_key > IDLE_SECONDS:
+                action = "continue"
+        return action
+
+
+def countdown_screen(stdscr):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    lines = [
+        "SoundCorrector - temporary boot options",
+        "",
+        "Laptop : %s" % laptop_name(),
+        "Brand  : %s" % detect_brand(),
+        "Option : %s" % current_option(),
+        "",
+        "Press any key to open the boot options screen.",
+        "",
+    ]
+    deadline = time.time() + COUNTDOWN_SECONDS
+    stdscr.timeout(200)
+    while True:
+        left = max(0, int(deadline - time.time() + 0.999))
+        height, width = stdscr.getmaxyx()
+        stdscr.erase()
+        y = max(0, (height - len(lines) - 2) // 2)
+        for text in lines:
+            if y < height:
+                try:
+                    stdscr.addnstr(y, max(0, (width - len(text)) // 2), text, width - 1, curses.A_BOLD)
+                except curses.error:
+                    pass
+            y += 1
+        text = "Continuing boot in %d s ..." % left
+        if y < height:
+            try:
+                stdscr.addnstr(y, max(0, (width - len(text)) // 2), text, width - 1)
+            except curses.error:
+                pass
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key != -1:
+            return True
+        if left <= 0:
+            return False
+
+
+def main():
+    if curses is None:
+        sys.stderr.write("python3 curses module is not available.\n")
+        return 1
+    clear_flag()
+    action = "continue"
+    try:
+        stdscr = curses.initscr()
+        try:
+            if countdown_screen(stdscr):
+                action = BootMenu(stdscr).run()
+        finally:
+            try:
+                curses.endwin()
+            except curses.error:
+                pass
+    except KeyboardInterrupt:
+        try:
+            curses.endwin()
+        except curses.error:
+            pass
+        action = "continue"
+    if action == "reboot":
+        os.sync()
+        code, out = run(["systemctl", "reboot"], timeout=30)
+        if code != 0:
+            code, out = run(["reboot"], timeout=30)
+        if code != 0:
+            sys.stderr.write("Reboot failed: %s\n" % out)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# ProcessRestore - saves the programs running in your user session
+# and starts them again after a reboot (at login).
+set -u
+
+MY_UID="$(id -u)"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/process-restore"
+SAVE_FILE="$CONFIG_DIR/saved.tsv"
+AUTOSTART_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/process-restore.desktop"
+SIMULATE=0
+
+if [ -t 1 ]; then
+  C_TITLE='\033[1;36m'; C_OK='\033[1;32m'; C_WARN='\033[1;33m'; C_ERR='\033[1;31m'; C_NONE='\033[0m'
+else
+  C_TITLE=''; C_OK=''; C_WARN=''; C_ERR=''; C_NONE=''
+fi
+
+title() { printf "\n${C_TITLE}== %s ==${C_NONE}\n" "$*"; }
+ok()    { printf "${C_OK}[ok]${C_NONE} %s\n" "$*"; }
+warn()  { printf "${C_WARN}[warn]${C_NONE} %s\n" "$*"; }
+error() { printf "${C_ERR}[error]${C_NONE} %s\n" "$*" >&2; }
+info()  { printf "     %s\n" "$*"; }
+
+usage() {
+  cat <<'EOF'
+Usage: ./ProcessRestore <command> [options]
+
+Commands:
+  save        Save the programs running now in your session.
+  list        Show the saved programs.
+  restore     Start the saved programs now.
+  enable      Start the saved programs automatically at login (after reboot).
+  disable     Stop starting them automatically at login.
+  clear       Delete the saved list.
+  gui         Open the graphical interface (needs python3-gi and GTK 3).
+  help        Show this help.
+
+Options:
+  --simulate, -n   Show what would be done, without changing anything.
+
+The saved list is stored in ~/.config/process-restore/saved.tsv.
+EOF
+}
+
+# Programs that belong to the desktop session or the system.
+# They start by themselves, so they are not saved.
+is_session_daemon() {
+  case "$1" in
+    systemd|dbus-daemon|dbus-broker|pipewire|pipewire-pulse|wireplumber|pulseaudio|dconf-service) return 0 ;;
+    gnome-shell|gnome-session|gnome-session-binary|gnome-keyring-daemon|gnome-terminal-server|goa-daemon|goa-identity-service) return 0 ;;
+    gnome-settings-daemon|gsd-*|csd-*|cinnamon|cinnamon-session|cinnamon-settings-daemon|cinnamon-screensaver|muffin) return 0 ;;
+    mate-settings-daemon|msd-*|marco|metacity|mate-screensaver|mate-power-manager|mate-panel|*-applet|*-status-icon) return 0 ;;
+    gvfsd|gvfsd-*|gvfs-*volume-monitor) return 0 ;;
+    tracker-*|xdg-desktop-portal*|xdg-document-portal|xdg-permission-store) return 0 ;;
+    plasmashell|kwin_*|ksmserver|kded*|kaccess|kactivitymanagerd|polkit-*|xembedsniproxy|kglobalaccel*|krunner|kdeconnectd|kdeconnect-indicator) return 0 ;;
+    xfce4-session|xfwm4|xfce4-panel|xfsettingsd|xfdesktop|xfce4-power-manager|xfce4-notifyd) return 0 ;;
+    nautilus|caja|nemo|thunar|pcmanfm|pcmanfm-qt) return 0 ;;
+    compton|picom|xcompmgr|redshift|light-locker|xss-lock) return 0 ;;
+    nm-applet|blueman-applet|blueman-tray|xapp-*|update-notifier|mintupdate*|aptd) return 0 ;;
+    Xorg|Xwayland|X) return 0 ;;
+    at-spi*|ibus-*|fcitx|fcitx5|ssh-agent|gpg-agent) return 0 ;;
+    evolution-*|snapd-desktop-integration|geoclue|obexd|flatpak-session-helper|revokefs-fuse) return 0 ;;
+    *crashpad*|*Crashpad*|*crash_handler*|*crash-handler*|WebKit*Process) return 0 ;;
+    bash|sh|dash|zsh|fish|ksh|tcsh|csh|ProcessRestore|process-restore) return 0 ;;
+  esac
+  return 1
+}
+
+proc_owner_ok() { [ "$(stat -c %u "/proc/$1" 2>/dev/null)" = "$MY_UID" ]; }
+
+ppid_of() {
+  local stat
+  stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  stat="${stat##*) }"
+  printf '%s' "$stat" | awk '{print $2}'
+}
+
+in_list() {
+  local pid="$1"; shift
+  local a
+  for a in "$@"; do
+    [ "$a" = "$pid" ] && return 0
+  done
+  return 1
+}
+
+env_value() {
+  local pid="$1" key="$2" line
+  while IFS= read -r line; do
+    case "$line" in
+      "$key="*) printf '%s' "${line#*=}"; return 0 ;;
+    esac
+  done < <(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)
+  return 1
+}
+
+save_processes() {
+  if [ "$MY_UID" -eq 0 ]; then
+    error "Run ProcessRestore as your normal user, not as root."
+    exit 1
+  fi
+
+  local -a ancestors=()
+  local p="$PPID"
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+    ancestors+=("$p")
+    p="$(ppid_of "$p")" || break
+  done
+  ancestors+=("$$")
+
+  local flatpak_bin snap_bin
+  flatpak_bin="$(command -v flatpak 2>/dev/null || true)"
+  snap_bin="$(command -v snap 2>/dev/null || true)"
+
+  local -A seen=()
+  local -a lines=()
+  local -a argv=()
+  local dir pid exe base arg cmd cwd quoted key fid sname skip joined has_arg i
+
+  for dir in /proc/[0-9]*; do
+    pid="${dir#/proc/}"
+    [ -d "$dir" ] || continue
+    proc_owner_ok "$pid" || continue
+    in_list "$pid" "${ancestors[@]}" && continue
+
+    exe="$(readlink "$dir/exe" 2>/dev/null)" || continue
+    exe="${exe% (deleted)}"
+    [ -x "$exe" ] || continue
+    base="$(basename "$exe")"
+    is_session_daemon "$base" && continue
+
+    argv=()
+    mapfile -d '' -t argv < "$dir/cmdline" 2>/dev/null || continue
+    [ "${#argv[@]}" -gt 0 ] || continue
+
+    # Skip helper processes (browser/Electron renderers, GPU, crash handlers...)
+    # and tray applets that the desktop session starts by itself.
+    skip=0
+    joined="${argv[*]}"
+    case "$joined" in
+      *--type=*|*-contentproc*|*--no-zygote-sandbox*|*--utility-sub-type=*) skip=1 ;;
+      *blueman-applet*|*blueman-tray*|*system-config-printer/applet.py*|*geoclue-2.0/demos/agent*|*xapp-sn-watcher*) skip=1 ;;
+    esac
+    [ "$skip" = "1" ] && continue
+
+    # Skip processes whose arguments after argv[0] are all empty.
+    has_arg=0
+    for ((i = 1; i < ${#argv[@]}; i++)); do
+      if [ -n "${argv[$i]}" ]; then has_arg=1; break; fi
+    done
+    if [ "${#argv[@]}" -gt 1 ] && [ "$has_arg" -eq 0 ]; then continue; fi
+
+    cwd="$(readlink "$dir/cwd" 2>/dev/null || true)"
+    [ -d "$cwd" ] || cwd="$HOME"
+
+    fid="$(env_value "$pid" FLATPAK_ID || true)"
+    sname="$(env_value "$pid" SNAP_INSTANCE_NAME || true)"
+
+    if [ -n "$fid" ] && [ -n "$flatpak_bin" ]; then
+      argv=("$flatpak_bin" run "$fid")
+      exe="$flatpak_bin"
+      cwd="$HOME"
+      key="flatpak:$fid"
+    elif [ -n "$sname" ] && [ -n "$snap_bin" ]; then
+      argv=("$snap_bin" run "$sname")
+      exe="$snap_bin"
+      cwd="$HOME"
+      key="snap:$sname"
+    else
+      case "${argv[0]}" in
+        /*) ;;
+        *) argv[0]="$exe" ;;
+      esac
+      key="$exe|${argv[1]:-}"
+    fi
+
+    [ -n "${seen[$key]:-}" ] && continue
+    seen[$key]=1
+
+    quoted=""
+    for arg in "${argv[@]}"; do
+      quoted+="$(printf '%q ' "$arg")"
+    done
+    quoted="${quoted% }"
+
+    lines+=("$(printf '%s\t%s\t%s' "$exe" "$cwd" "$quoted")")
+  done
+
+  title "Saving current programs"
+  if [ "${#lines[@]}" -eq 0 ]; then
+    warn "No user programs found to save."
+    return 0
+  fi
+
+  if [ "$SIMULATE" = "1" ]; then
+    for cmd in "${lines[@]}"; do
+      IFS=$'\t' read -r exe cwd quoted <<< "$cmd"
+      info "[simulate] $(basename "$exe"): $quoted"
+    done
+    info "Simulate mode: nothing was changed."
+    return 0
+  fi
+
+  mkdir -p "$CONFIG_DIR"
+  local tmp="$SAVE_FILE.tmp.$$"
+  {
+    echo "# ProcessRestore saved list - $(date '+%Y-%m-%d %H:%M')"
+    echo "# Format: executable <TAB> working folder <TAB> quoted command line"
+    printf '%s\n' "${lines[@]}"
+  } > "$tmp"
+  mv -f "$tmp" "$SAVE_FILE"
+  ok "Saved ${#lines[@]} program(s) to $SAVE_FILE"
+  info "To start them again after reboot: ./ProcessRestore enable"
+}
+
+exe_running() {
+  local want="$1" dir target
+  for dir in /proc/[0-9]*; do
+    target="$(readlink "$dir/exe" 2>/dev/null)" || continue
+    target="${target% (deleted)}"
+    [ "$target" = "$want" ] && return 0
+  done
+  return 1
+}
+
+env_running() {
+  local key="$1" value="$2" dir line
+  for dir in /proc/[0-9]*; do
+    [ -r "$dir/environ" ] || continue
+    while IFS= read -r line; do
+      if [ "$line" = "$key=$value" ]; then return 0; fi
+    done < <(tr '\0' '\n' < "$dir/environ" 2>/dev/null)
+  done
+  return 1
+}
+
+restore_processes() {
+  [ -f "$SAVE_FILE" ] || { error "No saved list. Run: ./ProcessRestore save"; exit 1; }
+  title "Restoring saved programs"
+
+  local total=0 started=0 skipped=0 failed=0
+  local exe cwd quoted resolved base
+  local -a argv=()
+
+  while IFS=$'\t' read -r exe cwd quoted; do
+    [ -z "$exe" ] && continue
+    case "$exe" in \#*) continue ;; esac
+    total=$((total + 1))
+
+    argv=()
+    if ! eval "argv=( $quoted )" 2>/dev/null; then
+      warn "Bad saved line, skipped: $exe"
+      failed=$((failed + 1))
+      continue
+    fi
+    [ "${#argv[@]}" -gt 0 ] || continue
+    base="$(basename "${argv[0]}")"
+
+    if [ "$base" = "flatpak" ] && [ "${argv[1]:-}" = "run" ] && [ -n "${argv[2]:-}" ]; then
+      if env_running FLATPAK_ID "${argv[2]}"; then
+        info "Already running: ${argv[2]}"
+        skipped=$((skipped + 1)); continue
+      fi
+    elif [ "$base" = "snap" ] && [ "${argv[1]:-}" = "run" ] && [ -n "${argv[2]:-}" ]; then
+      if env_running SNAP_INSTANCE_NAME "${argv[2]}" || env_running SNAP_NAME "${argv[2]}"; then
+        info "Already running: ${argv[2]}"
+        skipped=$((skipped + 1)); continue
+      fi
+    else
+      resolved="$(readlink -f "${argv[0]}" 2>/dev/null || printf '%s' "${argv[0]}")"
+      if exe_running "$resolved" || exe_running "${argv[0]}"; then
+        info "Already running: $base"
+        skipped=$((skipped + 1)); continue
+      fi
+    fi
+
+    if ! command -v "${argv[0]}" >/dev/null 2>&1; then
+      warn "Program not found, skipped: ${argv[0]}"
+      failed=$((failed + 1)); continue
+    fi
+
+    if [ "$SIMULATE" = "1" ]; then
+      info "[simulate] (cd ${cwd:-$HOME} && $quoted)"
+      started=$((started + 1))
+      continue
+    fi
+
+    (
+      if [ -n "$cwd" ] && [ -d "$cwd" ]; then
+        cd "$cwd" 2>/dev/null || true
+      fi
+      setsid "${argv[@]}" >/dev/null 2>&1 < /dev/null &
+    )
+    ok "Started: $base"
+    started=$((started + 1))
+    sleep 0.2
+  done < "$SAVE_FILE"
+
+  echo
+  if [ "$total" -eq 0 ]; then
+    info "The saved list is empty."
+  else
+    ok "Restore finished: $started started, $skipped already running, $failed skipped."
+  fi
+}
+
+list_saved() {
+  [ -f "$SAVE_FILE" ] || { error "No saved list. Run: ./ProcessRestore save"; exit 1; }
+  title "Saved programs ($SAVE_FILE)"
+  local exe cwd quoted count=0
+  while IFS=$'\t' read -r exe cwd quoted; do
+    [ -z "$exe" ] && continue
+    case "$exe" in \#*) continue ;; esac
+    printf "  %-22s %s\n" "$(basename "$exe")" "$quoted"
+    count=$((count + 1))
+  done < "$SAVE_FILE"
+  echo
+  info "$count program(s) saved."
+  if [ -f "$AUTOSTART_FILE" ]; then
+    ok "Autostart: enabled."
+  else
+    info "Autostart: disabled (run './ProcessRestore enable' to start them after reboot)."
+  fi
+}
+
+enable_autostart() {
+  local self_dir self
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  self="$self_dir/$(basename "${BASH_SOURCE[0]}")"
+  if [ "$SIMULATE" = "1" ]; then
+    info "[simulate] write $AUTOSTART_FILE"
+    info "[simulate] Exec=/bin/bash \"$self\" restore"
+    return 0
+  fi
+  mkdir -p "$(dirname "$AUTOSTART_FILE")"
+  cat > "$AUTOSTART_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=ProcessRestore
+Comment=Start the saved programs again after login
+Exec=/bin/bash "$self" restore
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+  ok "Autostart enabled: $AUTOSTART_FILE"
+  if [ -f "$SAVE_FILE" ]; then
+    info "The saved programs will start again at your next login (after reboot)."
+  else
+    warn "No saved list yet. Run: ./ProcessRestore save"
+  fi
+}
+
+disable_autostart() {
+  if [ "$SIMULATE" = "1" ]; then
+    info "[simulate] remove $AUTOSTART_FILE"
+    return 0
+  fi
+  if [ -f "$AUTOSTART_FILE" ]; then
+    rm -f "$AUTOSTART_FILE"
+    ok "Autostart disabled."
+  else
+    info "Autostart was not enabled."
+  fi
+}
+
+clear_saved() {
+  if [ "$SIMULATE" = "1" ]; then
+    info "[simulate] remove $SAVE_FILE"
+    return 0
+  fi
+  if [ -f "$SAVE_FILE" ]; then
+    rm -f "$SAVE_FILE"
+    ok "Saved list deleted."
+  else
+    info "There is no saved list."
+  fi
+}
+
+CMD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --simulate|-n) SIMULATE=1 ;;
+    -h|--help|help) CMD="help" ;;
+    save|list|restore|enable|disable|clear|gui) CMD="$1" ;;
+    *) error "Unknown option: $1"; usage; exit 1 ;;
+  esac
+  shift
+done
+
+case "$CMD" in
+  help) usage ;;
+  save) save_processes ;;
+  list) list_saved ;;
+  restore) restore_processes ;;
+  enable) enable_autostart ;;
+  disable) disable_autostart ;;
+  clear) clear_saved ;;
+  gui)
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if ! command -v python3 >/dev/null 2>&1; then
+      error "python3 is not installed. Install python3 and python3-gi to use the interface."
+      exit 1
+    fi
+    exec python3 "$self_dir/ProcessRestore-gui" ;;
+  *) usage; exit 1 ;;
+esac
